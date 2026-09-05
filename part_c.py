@@ -1,237 +1,333 @@
-"""
-COL 774 - Assignment 1, Part 2(c): Binary AF detection with logistic regression.
-
-Pipeline:
-  1. Base features: the 392 provided columns (78 baseline + 314 Goodfellow).
-     +/-inf -> NaN, median imputation, drop near-constant columns,
-     standardise. All statistics fit on training rows only.
-  2. Engineered block (fit on train only), motivated by CinC-2017 literature:
-     AF = irregular RR AND absent P-waves; ectopy/noise = irregular RR with
-     P-waves / poor detection quality. A linear model cannot express that
-     conjunction, so we add explicit products:
-       irregularity x {p-wave energy, QRS confidence, beat quality} and
-       squares of the irregularity features.
-  3. Train on train.csv + val.csv combined (48 patients; allowed by spec).
-  4. Model + threshold selected by maximin patient-grouped OOF M
-     (worst fold's M = TPR - 100*FPR, tie-break mean), pooled TPR >= 0.13.
-  5. Prints per-fold results and per-patient FP report.
-
-Usage:
-    python3 part_c.py dataset_dir/ model.pkl final_features.csv
-"""
-
 import os
 import pickle
 import sys
 
 import numpy as np
 import pandas as pd
+from scipy import signal as sps
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedGroupKFold
 
 SEED = 774
-EPS_PENALTY = 100.0
-TPR_MARGIN = 0.13
+FALSE_POSITIVE_PENALTY = 100.0
+REGULARISATION_GRID = (1e-2,1e-3, 1e-4)
 N_FOLDS = 5
-C_GRID = [0.001, 0.003, 0.01, 0.03]
-WEIGHT_GRID = [None, "balanced"]
-N_THRESH_CAND = 2000
+RECALL_FLOOR = 0.70
+METADATA_COLUMNS = {"release_id", "patient", "label"}
+CONSTANT_TOLERANCE = 1e-6
+STANDARD_CLIP = 10.0
+SAMPLING_RATE = 250.0
 
-META_COLS = {"release_id", "release id", "patient", "label"}
+COMBO_FEATURE_NAMES = [
+    "cb_env_p90_p10", "cb_env_resp_frac",
+    "cb_env_ac_peak", "cb_env_ac_lag_bpm", "cb_env_ac_2nd",
+    "cb_band_corr", "cb_dos_frac", "cb_env_ac_50",
+]
 
-# CinC-2017-motivated interaction block (only columns that exist are used)
-IRREGULARITY_COLS = ["rr_cv", "rr_rmssd_s", "rr_pnn50", "rr_pnn20",
-                     "rr_sd1", "rr_sampen", "rr_cvsd", "delta_rr_mad_s"]
-CONTEXT_COLS = ["beat_p_wave_energy", "qrs_detection_confidence",
-                "valid_beat_fraction", "qrs_prominence_median"]
+def bandpass(x, low_hz, high_hz):
+    nyquist = SAMPLING_RATE / 2
+    b, a = sps.butter(3, [low_hz / nyquist, high_hz / nyquist], btype="band")
+    return sps.filtfilt(b, a, x)
 
+def moving_average(x, width):
+    cumulative = np.cumsum(np.concatenate([[0.0], x]))
+    length = len(x)
+    low = np.clip(np.arange(length) - width // 2, 0, length)
+    high = np.clip(np.arange(length) - width // 2 + width, 0, length)
+    return (cumulative[high] - cumulative[low]) / np.maximum(high - low, 1)
 
-def get_feature_columns(df):
-    return [c for c in df.columns if c.strip() not in META_COLS]
+def correlation(a, b):
+    a = a - a.mean()
+    b = b - b.mean()
+    return float(a @ b / (np.sqrt((a @ a) * (b @ b)) + 1e-12))
 
+def extract_combo_features(x):
+    features = {name: np.nan for name in COMBO_FEATURE_NAMES}
+    try:
+        x = np.asarray(x, float)
+        x = x - np.median(x)
+        power = float(x @ x) + 1e-12
+        low_band = bandpass(x, 1.0, 8.0)
+        high_band = bandpass(x, 8.0, 20.0)
+        qrs_band = bandpass(x, 5.0, 15.0)
 
-def clean(X):
-    X = np.asarray(X, dtype=np.float64)
-    X[~np.isfinite(X)] = np.nan
-    return X
+        features["cb_band_corr"] = correlation(np.abs(low_band),
+                                               np.abs(high_band))
 
+        detrended = moving_average(x, 4) - moving_average(x, int(0.43 * SAMPLING_RATE))
+        features["cb_dos_frac"] = float(detrended @ detrended) / power
 
-def fit_preprocessing(X_train, feat_names):
-    medians = np.nanmedian(X_train, axis=0)
-    medians = np.where(np.isfinite(medians), medians, 0.0)
-    X = np.where(np.isnan(X_train), medians, X_train)
-    stds = X.std(axis=0)
-    keep = stds > 1e-12
-    Xk = X[:, keep]
-    kept_names = [n for n, k in zip(feat_names, keep) if k]
-    means = Xk.mean(axis=0)
-    scales = Xk.std(axis=0)
-    scales[scales == 0.0] = 1.0
-    Z = (Xk - means) / scales
+        envelope = moving_average(np.abs(qrs_band), int(0.12 * SAMPLING_RATE))
+        p10, p90 = np.percentile(envelope, [10, 90])
+        features["cb_env_p90_p10"] = float(p90 / (p10 + 1e-12))
 
-    idx = {n: i for i, n in enumerate(kept_names)}
-    pairs = [(idx[a], idx[b], f"{a}*{b}")
-             for a in IRREGULARITY_COLS if a in idx
-             for b in CONTEXT_COLS if b in idx]
-    squares = [(idx[a], f"{a}^2") for a in IRREGULARITY_COLS if a in idx]
+        centred = envelope - envelope.mean()
+        variance = float(centred @ centred) + 1e-12
+        low_lag = int(60 * SAMPLING_RATE / 240)
+        high_lag = int(60 * SAMPLING_RATE / 30)
+        lags = np.arange(low_lag, min(high_lag, len(centred) - 1))
+        autocorrelation = np.array([
+            float(centred[:len(centred) - lag] @ centred[lag:]) / variance
+            for lag in lags])
+        peak = int(np.argmax(autocorrelation))
+        features["cb_env_ac_peak"] = float(autocorrelation[peak])
+        features["cb_env_ac_lag_bpm"] = float(60 * SAMPLING_RATE / lags[peak])
+        far = np.abs(lags - lags[peak]) > int(0.15 * SAMPLING_RATE)
+        features["cb_env_ac_2nd"] = (float(autocorrelation[far].max())
+                                     if far.any() else np.nan)
+        lag_50 = int(round(60 * SAMPLING_RATE / 50))
+        if low_lag <= lag_50 < lags[-1]:
+            features["cb_env_ac_50"] = float(autocorrelation[lag_50 - low_lag])
 
-    E = engineered_block(Z, pairs, squares)
-    e_means = E.mean(axis=0) if E.shape[1] else np.zeros(0)
-    e_scales = E.std(axis=0) if E.shape[1] else np.zeros(0)
-    e_scales[e_scales == 0.0] = 1.0
+        frequencies, spectrum = sps.welch(centred, fs=SAMPLING_RATE,
+                                          nperseg=min(1024, len(centred)))
+        respiratory = (frequencies >= 0.15) & (frequencies <= 0.4)
+        features["cb_env_resp_frac"] = float(
+            spectrum[respiratory].sum() / (spectrum.sum() + 1e-12))
+    except Exception:
+        pass
+    return features
 
-    names = (kept_names + [p[2] for p in pairs] + [s[1] for s in squares])
-    return {"medians": medians, "keep": keep, "means": means,
-            "scales": scales, "pairs": pairs, "squares": squares,
-            "e_means": e_means, "e_scales": e_scales, "names": names}
+def load_combo_features(dataset_dir, needed_ids):
+    signals_dir = os.path.join(dataset_dir, "raw_signals")
+    if not os.path.isdir(signals_dir):
+        print("  raw_signals/ not found - using the given features only")
+        return None
 
+    wanted = set(needed_ids)
+    extracted = {}
+    try:
+        files = sorted(f for f in os.listdir(signals_dir) if f.endswith(".npz"))
+        for position, filename in enumerate(files, start=1):
+            with np.load(os.path.join(signals_dir, filename)) as archive:
+                ids, signals = archive["release_id"], archive["signal"]
+                for row, release_id in enumerate(ids):
+                    if release_id in wanted:
+                        extracted[release_id] = extract_combo_features(signals[row])
+            if position % 10 == 0 or position == len(files):
+                print(f"  raw signals {position}/{len(files)}, "
+                      f"{len(extracted)} windows", flush=True)
+    except Exception as error:
+        print(f"  raw extraction failed ({error}) - continuing without it")
+        return None
+    return extracted
 
-def engineered_block(Z, pairs, squares):
-    cols = [Z[:, i] * Z[:, j] for i, j, _ in pairs]
-    cols += [Z[:, i] ** 2 for i, _ in squares]
-    return (np.column_stack(cols) if cols
-            else np.zeros((Z.shape[0], 0)))
+def build_feature_matrix(df, release_ids, given_columns, combo_lookup):
+    given = to_float_matrix(df, given_columns)
+    if combo_lookup is None:
+        return given
+    absent = {name: np.nan for name in COMBO_FEATURE_NAMES}
+    rows = pd.DataFrame([combo_lookup.get(rid, absent) for rid in release_ids],
+                        columns=COMBO_FEATURE_NAMES)
+    combo = np.array(rows.to_numpy(float), copy=True)
+    combo[~np.isfinite(combo)] = np.nan
+    return np.hstack([given, combo])
 
+def feature_columns(df):
+    return [c for c in df.columns if c.strip() not in METADATA_COLUMNS]
 
-def apply_preprocessing(X, st):
-    X = np.where(np.isnan(X), st["medians"], X)
-    Z = (X[:, st["keep"]] - st["means"]) / st["scales"]
-    E = engineered_block(Z, st["pairs"], st["squares"])
-    if E.shape[1]:
-        E = (E - st["e_means"]) / st["e_scales"]
-    return np.hstack([Z, E])
+def to_float_matrix(df, columns):
+    matrix = df[columns].to_numpy(float)
+    matrix[~np.isfinite(matrix)] = np.nan
+    return matrix
 
+def fit_preprocessing(X_train):
+    medians = np.nan_to_num(np.nanmedian(X_train, axis=0))
+    imputed = np.where(np.isnan(X_train), medians, X_train)
+    spread = imputed.std(axis=0)
+    return {
+        "medians": medians,
+        "centre": imputed.mean(axis=0),
+        "scale": np.where(spread <= CONSTANT_TOLERANCE, 1.0, spread),
+        "informative": spread > CONSTANT_TOLERANCE,
+    }
 
-def stats(y_true, y_pred):
-    P = max(int((y_true == 1).sum()), 1)
-    N = max(int((y_true == 0).sum()), 1)
-    tp = int(((y_pred == 1) & (y_true == 1)).sum())
-    fp = int(((y_pred == 1) & (y_true == 0)).sum())
-    tpr, fpr = tp / P, fp / N
-    return {"M": tpr - EPS_PENALTY * fpr, "tpr": tpr, "fpr": fpr,
-            "tp": tp, "fp": fp, "prec": tp / max(tp + fp, 1)}
+def apply_preprocessing(X, prep):
+    imputed = np.where(np.isnan(X), prep["medians"], X)
+    standardised = (imputed - prep["centre"]) / prep["scale"]
+    standardised = np.clip(standardised, -STANDARD_CLIP, STANDARD_CLIP)
+    return standardised[:, prep["informative"]]
 
+def score(y_true, y_pred):
+    positives = max(int((y_true == 1).sum()), 1)
+    negatives = max(int((y_true == 0).sum()), 1)
+    true_positives = int(((y_pred == 1) & (y_true == 1)).sum())
+    false_positives = int(((y_pred == 1) & (y_true == 0)).sum())
 
-def fold_ms(y, p, fold_of, t):
-    pred = (p >= t).astype(int)
-    return [stats(y[fold_of == k], pred[fold_of == k])["M"]
-            for k in range(N_FOLDS)]
+    tpr = true_positives / positives
+    fpr = false_positives / negatives
+    return {
+        "M": tpr - FALSE_POSITIVE_PENALTY * fpr,
+        "tpr": tpr,
+        "fpr": fpr,
+        "tp": true_positives,
+        "fp": false_positives,
+        "precision": true_positives / max(true_positives + false_positives, 1),
+    }
 
+def class_weights(y):
+    positives = int((y == 1).sum())
+    negatives = int((y == 0).sum())
+    ratio = FALSE_POSITIVE_PENALTY * (positives + 10) / (negatives + 50)
+    return {0: ratio, 1: 1.0}
 
-def robust_threshold(y, p, fold_of, tpr_floor=TPR_MARGIN):
-    pos = p[y == 1]
-    cand = np.unique(np.quantile(pos, np.linspace(0.0, 1.0, N_THRESH_CAND)))
-    best_t, best_key = None, (-np.inf, -np.inf)
-    for t in cand:
-        if stats(y, (p >= t).astype(int))["tpr"] < tpr_floor:
-            continue
-        ms = fold_ms(y, p, fold_of, t)
-        key = (min(ms), float(np.mean(ms)))
-        if key > best_key:
-            best_key, best_t = key, float(t)
-    if best_t is None:
-        pos_sorted = np.sort(pos)[::-1]
-        k = max(int(np.ceil(tpr_floor * len(pos_sorted))), 1)
-        best_t = float(pos_sorted[k - 1])
-    return best_t
+def fit_model(X, y, regularisation_c):
+    model = LogisticRegression(C=regularisation_c, class_weight=class_weights(y),
+                               penalty="l1", solver="liblinear", max_iter=5000,
+                               random_state=SEED)
+    model.fit(X, y)
+    return model
 
+def counts_at_or_above(scores, candidates):
+    ordered = np.sort(scores)
+    return len(ordered) - np.searchsorted(ordered, candidates, side="left")
 
-def make_model(C, cw):
-    return LogisticRegression(C=C, class_weight=cw, solver="lbfgs",
-                              max_iter=2000, random_state=SEED)
+def choose_threshold(y, out_of_fold):
+    af_scores = out_of_fold[y == 1]
+    candidates = np.unique(af_scores)
 
+    positives = max(int((y == 1).sum()), 1)
+    negatives = max(int((y == 0).sum()), 1)
+    true_positives = counts_at_or_above(out_of_fold[y == 1], candidates)
+    false_positives = counts_at_or_above(out_of_fold[y == 0], candidates)
+
+    recall = true_positives / positives
+    pooled_m = recall - FALSE_POSITIVE_PENALTY * false_positives / negatives
+
+    allowed = recall >= RECALL_FLOOR
+    if not allowed.any():
+        return float(np.quantile(af_scores, 1.0 - RECALL_FLOOR))
+
+    scores = pooled_m[allowed]
+    best = np.flatnonzero(scores == scores.max())[0]
+    return float(candidates[allowed][best])
+
+def report_folds(y, predicted, fold_index):
+    for k in range(N_FOLDS):
+        fold = score(y[fold_index == k], predicted[fold_index == k])
+        print(f"  fold {k}: M={fold['M']:+.4f} tpr={fold['tpr']:.3f} "
+              f"fpr={fold['fpr']:.5f} TP={fold['tp']} FP={fold['fp']}")
+
+    pooled = score(y, predicted)
+    print(f"  pooled: M={pooled['M']:+.4f} tpr={pooled['tpr']:.3f} "
+          f"fpr={pooled['fpr']:.5f} precision={pooled['precision']:.3f}")
+
+def cross_validate(X, y, patients, regularisation_c):
+    splitter = StratifiedGroupKFold(n_splits=N_FOLDS, shuffle=True,
+                                    random_state=SEED)
+    folds = list(splitter.split(X, y, patients))
+
+    fold_index = np.empty(len(y), dtype=int)
+    out_of_fold = np.zeros(len(y))
+    for k, (train_rows, held_out) in enumerate(folds):
+        fold_index[held_out] = k
+        model = fit_model(X[train_rows], y[train_rows], regularisation_c)
+        out_of_fold[held_out] = model.predict_proba(X[held_out])[:, 1]
+    return out_of_fold, fold_index
+
+def held_out_scores(X_train, y_train, patients_train, X_val, regularisation_c):
+    out_of_fold, fold_index = cross_validate(X_train, y_train, patients_train,
+                                             regularisation_c)
+    model = fit_model(X_train, y_train, regularisation_c)
+    val_scores = model.predict_proba(X_val)[:, 1]
+    return out_of_fold, fold_index, val_scores
+
+def select_regularisation(X_train, y_train, patients_train, X_val, y_val):
+    combined_y = np.concatenate([y_train, y_val])
+    best = None
+    for regularisation_c in REGULARISATION_GRID:
+        out_of_fold, fold_index, val_scores = held_out_scores(
+            X_train, y_train, patients_train, X_val, regularisation_c)
+        combined = np.concatenate([out_of_fold, val_scores])
+        threshold = choose_threshold(combined_y, combined)
+        pooled = score(combined_y, (combined >= threshold).astype(int))["M"]
+        print(f"  C={regularisation_c:<8.0e} pooled M={pooled:+.4f}")
+        if best is None or pooled > best[0]:
+            best = (pooled, regularisation_c, out_of_fold, fold_index,
+                    val_scores, threshold)
+    return best[1:]
+
+def report_split(name, y_true, scores, threshold):
+    result = score(y_true, (scores >= threshold).astype(int))
+    print(f"  {name}: M={result['M']:+.4f} tpr={result['tpr']:.3f} "
+          f"fpr={result['fpr']:.5f} TP={result['tp']} FP={result['fp']} "
+          f"precision={result['precision']:.3f}")
+
+def save_model(path, model, threshold, regularisation_c):
+    weights = model.coef_.ravel().astype(np.float64)
+    with open(path, "wb") as handle:
+        pickle.dump({
+            "weights": weights,
+            "bias": float(model.intercept_[0]),
+            "threshold": float(threshold),
+            "method": "logistic regression on given + combination features, "
+                      f"C={regularisation_c:g}, recall floor {RECALL_FLOOR}",
+        }, handle)
+
+def save_features(path, X_test, release_ids):
+    columns = [f"feat_{i}" for i in range(X_test.shape[1])]
+    features = pd.DataFrame(X_test, columns=columns)
+    features["release_id"] = release_ids
+    features.to_csv(path, index=False)
 
 def main():
+    if len(sys.argv) != 4:
+        print("usage: python3 part_c.py dataset_dir/ model.pkl "
+              "final_features.csv")
+        sys.exit(1)
     dataset_dir, model_path, features_path = sys.argv[1:4]
 
-    train_df = pd.read_csv(os.path.join(dataset_dir, "train.csv"))
-    val_df = pd.read_csv(os.path.join(dataset_dir, "val.csv"))
-    test_df = pd.read_csv(os.path.join(dataset_dir, "test.csv"))
+    train = pd.read_csv(os.path.join(dataset_dir, "train.csv"))
+    val = pd.read_csv(os.path.join(dataset_dir, "val.csv"))
+    test = pd.read_csv(os.path.join(dataset_dir, "test.csv"))
+    given_columns = feature_columns(train)
 
-    feat_cols = get_feature_columns(train_df)
-    rid_col = "release_id" if "release_id" in test_df.columns else "release id"
+    combo_lookup = load_combo_features(
+        dataset_dir, list(train["release_id"]) + list(val["release_id"])
+        + list(test["release_id"]))
 
-    full_df = pd.concat([train_df, val_df], ignore_index=True)
-    X_raw = clean(full_df[feat_cols].to_numpy())
-    y = full_df["label"].to_numpy(np.int64)
-    groups = full_df["patient"].to_numpy()
-    X_test_raw = clean(test_df[feat_cols].to_numpy())
+    raw_train = build_feature_matrix(train, train["release_id"],
+                                     given_columns, combo_lookup)
+    raw_val = build_feature_matrix(val, val["release_id"],
+                                   given_columns, combo_lookup)
+    raw_test = build_feature_matrix(test, test["release_id"],
+                                    given_columns, combo_lookup)
 
-    prep = fit_preprocessing(X_raw, feat_cols)
-    X = apply_preprocessing(X_raw, prep)
-    X_test = apply_preprocessing(X_test_raw, prep)
-    d = X.shape[1]
-    n_inter = len(prep["pairs"]) + len(prep["squares"])
-    print(f"features: {d} total ({d - n_inter} base + {n_inter} engineered)")
-    assert d < 500, f"feature dimension {d} must be < 500"
+    prep = fit_preprocessing(raw_train)
+    X_train = apply_preprocessing(raw_train, prep)
+    X_val = apply_preprocessing(raw_val, prep)
+    X_test = apply_preprocessing(raw_test, prep)
 
-    cv = StratifiedGroupKFold(n_splits=N_FOLDS, shuffle=True,
-                              random_state=SEED)
-    folds = list(cv.split(X, y, groups))
-    fold_of = np.empty(len(y), dtype=int)
-    for k, (_, va_idx) in enumerate(folds):
-        fold_of[va_idx] = k
+    y_train = train["label"].to_numpy(np.int64)
+    y_val = val["label"].to_numpy(np.int64)
+    patients_train = train["patient"].to_numpy()
 
-    best = {"key": (-np.inf, -np.inf)}
-    for C in C_GRID:
-        for cw in WEIGHT_GRID:
-            oof = np.zeros(len(y))
-            for tr_idx, va_idx in folds:
-                clf = make_model(C, cw)
-                clf.fit(X[tr_idx], y[tr_idx])
-                oof[va_idx] = clf.predict_proba(X[va_idx])[:, 1]
-            t = robust_threshold(y, oof, fold_of)
-            ms = fold_ms(y, oof, fold_of, t)
-            sp = stats(y, (oof >= t).astype(int))
-            key = (min(ms), float(np.mean(ms)))
-            print(f"C={C:<6} cw={str(cw):<9} minM={min(ms):+.4f} "
-                  f"meanM={np.mean(ms):+.4f} pooled M={sp['M']:+.4f} "
-                  f"tpr={sp['tpr']:.3f} prec={sp['prec']:.3f}")
-            if key > best["key"]:
-                best = {"key": key, "C": C, "cw": cw, "oof": oof.copy(),
-                        "t": t}
+    n_combo = len(COMBO_FEATURE_NAMES) if combo_lookup else 0
+    n_features = X_train.shape[1]
+    print(f"features: {n_features} ({n_features - n_combo} given + {n_combo} "
+          f"combination) over {len(np.unique(patients_train))} training "
+          f"patients + {len(np.unique(val['patient']))} validation patients")
+    assert n_features < 500, f"feature dimension {n_features} must be < 500"
 
-    threshold = best["t"]
-    print(f"selected: C={best['C']} class_weight={best['cw']} "
-          f"threshold={threshold:.6f}")
+    print("selecting regularisation:")
+    regularisation_c, out_of_fold, fold_index, val_scores, threshold = \
+        select_regularisation(X_train, y_train, patients_train, X_val, y_val)
+    print(f"chosen C = {regularisation_c:.0e}")
+    print(f"threshold = {threshold:.6f} (recall floor {RECALL_FLOOR})")
 
-    pred = (best["oof"] >= threshold).astype(int)
-    for k in range(N_FOLDS):
-        s = stats(y[fold_of == k], pred[fold_of == k])
-        print(f"  fold {k}: M={s['M']:+.4f} tpr={s['tpr']:.3f} "
-              f"fpr={s['fpr']:.5f} TP={s['tp']} FP={s['fp']}")
-    sp = stats(y, pred)
-    print(f"pooled: M={sp['M']:+.4f} tpr={sp['tpr']:.3f} "
-          f"fpr={sp['fpr']:.5f} prec={sp['prec']:.3f}")
+    report_folds(y_train, (out_of_fold >= threshold).astype(int), fold_index)
+    report_split("val @ threshold", y_val, val_scores, threshold)
+    report_split("val @ 0.5      ", y_val, val_scores, 0.5)
 
-    fp_mask = (pred == 1) & (y == 0)
-    if fp_mask.any():
-        rep = (pd.DataFrame({"patient": groups, "fp": fp_mask,
-                             "nonaf": (y == 0)})
-               .groupby("patient").sum().sort_values("fp", ascending=False))
-        rep = rep[rep.fp > 0]
-        print("FP by patient (patient, FP count / non-AF windows):")
-        for pid, row in rep.head(10).iterrows():
-            print(f"  {pid}: {int(row.fp)} / {int(row.nonaf)}")
-    else:
-        print("no OOF false positives at chosen threshold")
+    X_labelled = np.vstack([X_train, X_val])
+    y_labelled = np.concatenate([y_train, y_val])
+    final_model = fit_model(X_labelled, y_labelled, regularisation_c)
+    save_model(model_path, final_model, threshold, regularisation_c)
+    save_features(features_path, X_test, test["release_id"].to_numpy())
 
-    clf = make_model(best["C"], best["cw"])
-    clf.fit(X, y)
-    weights = clf.coef_.ravel().astype(np.float64)
-    bias = float(clf.intercept_[0])
-    assert weights.shape[0] == d
-
-    with open(model_path, "wb") as f:
-        pickle.dump({"weights": weights, "bias": bias,
-                     "threshold": float(threshold),
-                     "method": f"LR C={best['C']} cw={best['cw']} "
-                               f"train+val maximin +interactions"}, f)
-
-    out = pd.DataFrame(X_test, columns=[f"feat_{j}" for j in range(d)])
-    out["release_id"] = test_df[rid_col].to_numpy()
-    out.to_csv(features_path, index=False)
-
+    flagged = int((final_model.predict_proba(X_test)[:, 1] >= threshold).sum())
+    print(f"test rows: {len(X_test)}, predicted positive: {flagged} "
+          f"({flagged / len(X_test) * 100:.2f}%)")
 
 if __name__ == "__main__":
     main()
