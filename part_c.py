@@ -12,7 +12,8 @@ SEED = 774
 FALSE_POSITIVE_PENALTY = 100.0
 REGULARISATION_GRID = (1e-2,1e-3, 1e-4)
 N_FOLDS = 5
-RECALL_FLOOR = 0.70
+RECALL_FLOORS = (0.70, 0.60, 0.50, 0.40, 0.30)
+MINIMUM_THRESHOLD = 0.25
 METADATA_COLUMNS = {"release_id", "patient", "label"}
 CONSTANT_TOLERANCE = 1e-6
 STANDARD_CLIP = 10.0
@@ -182,25 +183,37 @@ def counts_at_or_above(scores, candidates):
     ordered = np.sort(scores)
     return len(ordered) - np.searchsorted(ordered, candidates, side="left")
 
-def choose_threshold(y, out_of_fold):
-    af_scores = out_of_fold[y == 1]
-    candidates = np.unique(af_scores)
-
+def threshold_for_floor(y, out_of_fold, recall_floor):
+    candidates = np.unique(out_of_fold[y == 1])
     positives = max(int((y == 1).sum()), 1)
     negatives = max(int((y == 0).sum()), 1)
     true_positives = counts_at_or_above(out_of_fold[y == 1], candidates)
     false_positives = counts_at_or_above(out_of_fold[y == 0], candidates)
-
     recall = true_positives / positives
     pooled_m = recall - FALSE_POSITIVE_PENALTY * false_positives / negatives
-
-    allowed = recall >= RECALL_FLOOR
+    allowed = recall >= recall_floor
     if not allowed.any():
-        return float(np.quantile(af_scores, 1.0 - RECALL_FLOOR))
-
+        return None
     scores = pooled_m[allowed]
     best = np.flatnonzero(scores == scores.max())[0]
     return float(candidates[allowed][best])
+
+def choose_threshold(y, out_of_fold):
+    fallback = None
+    for recall_floor in RECALL_FLOORS:
+        threshold = threshold_for_floor(y, out_of_fold, recall_floor)
+        if threshold is None:
+            continue
+        if fallback is None:
+            fallback = threshold
+        if threshold >= MINIMUM_THRESHOLD:
+            print(f"  recall floor {recall_floor:.2f} -> threshold "
+                  f"{threshold:.6f} (accepted)")
+            return threshold
+        print(f"  recall floor {recall_floor:.2f} -> threshold "
+              f"{threshold:.6f} (below {MINIMUM_THRESHOLD}, relaxing)")
+    print("  no floor reached the minimum threshold; using the most demanding")
+    return fallback
 
 def report_folds(y, predicted, fold_index):
     for k in range(N_FOLDS):
@@ -261,7 +274,7 @@ def save_model(path, model, threshold, regularisation_c):
             "bias": float(model.intercept_[0]),
             "threshold": float(threshold),
             "method": "logistic regression on given + combination features, "
-                      f"C={regularisation_c:g}, recall floor {RECALL_FLOOR}",
+                      f"C={regularisation_c:g}, adaptive recall floor",
         }, handle)
 
 def save_features(path, X_test, release_ids):
@@ -313,7 +326,7 @@ def main():
     regularisation_c, out_of_fold, fold_index, val_scores, threshold = \
         select_regularisation(X_train, y_train, patients_train, X_val, y_val)
     print(f"chosen C = {regularisation_c:.0e}")
-    print(f"threshold = {threshold:.6f} (recall floor {RECALL_FLOOR})")
+    print(f"threshold = {threshold:.6f}")
 
     report_folds(y_train, (out_of_fold >= threshold).astype(int), fold_index)
     report_split("val @ threshold", y_val, val_scores, threshold)
