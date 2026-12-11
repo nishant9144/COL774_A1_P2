@@ -1,0 +1,12 @@
+# Datasets and features extracted from them are large and are not redistributed here.
+partc_data_updated/
+localeval/
+part_ab_*.csv
+features_val.csv
+final_features.csv
+.partc_raw_cache_v2.pkl
+
+.DS_Store
+.idea/
+__pycache__/
+*.pyc

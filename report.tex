@@ -1,0 +1,240 @@
+\documentclass[10pt]{article}
+\usepackage[a4paper,margin=0.75in]{geometry}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{subcaption}
+\usepackage{caption}
+\usepackage[T1]{fontenc}
+\usepackage{siunitx}
+\setlength{\parskip}{2pt}
+\setlength{\parindent}{0pt}
+\captionsetup{font=small,labelfont=bf}
+
+\title{\vspace{-3.5em}COL~774 Assignment 1 --- Report\\ \large Part 2 ---
+Logistic Regression: ECG Rhythm Classification}
+\author{Nishant Kumar (Entry No.: 2023CS10522) \and Manvendra Rajpurohit (Entry No.: 2023CS10936)}
+\date{\vspace{-1em}}
+
+\begin{document}
+\maketitle
+\vspace{-2.2em}
+
+\section{Part (a): Gradient-Descent Variants}
+
+All four optimisers are implemented from scratch exactly as prescribed:
+zero initialisation, \texttt{float64}, stabilised softmax (row-max
+subtraction, shifted logits clipped to $[-60,0]$), gradients divided by the
+current batch size, seed 774 via \texttt{numpy.random.default\_rng(774)}
+with one fresh permutation per epoch, and the exact epoch/learning-rate
+schedule of the statement. Our weight trajectories match the released
+reference snapshots for the first five epochs of every method to within
+$5\times10^{-10}$, and our per-epoch training losses match the released
+\texttt{loss\_by\_epoch.csv} to $10^{-15}$. Figure~\ref{fig:parta} plots
+mean cross-entropy against \emph{cumulative training time} (log scale;
+loss-evaluation time excluded from the clock) for all four methods, on
+training and validation data.
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}{0.49\textwidth}
+    \includegraphics[width=\linewidth]{figs/fig_a_train.png}
+    \caption{Training loss vs.\ time.}
+  \end{subfigure}\hfill
+  \begin{subfigure}{0.49\textwidth}
+    \includegraphics[width=\linewidth]{figs/fig_a_val.png}
+    \caption{Validation loss vs.\ time (dots: min.\ val.\ loss).}
+  \end{subfigure}
+  \caption{Mean cross-entropy loss against cumulative training time for the
+  four prescribed optimisers.}
+  \label{fig:parta}
+\end{figure}
+
+\begin{center}\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Method & Epochs & Time (s) & Final train & Final val & Min val & Min-val epoch \\
+\midrule
+Full-batch GD & 500 & 0.88 & 0.4793 & 0.5339 & 0.5339 & 500 \\
+Mini-batch GD & 200 & 1.27 & 0.4652 & 0.5301 & 0.5281 & 72 \\
+SGD & 30 & 3.49 & 0.4857 & 0.5350 & 0.5350 & 30 \\
+Mini-batch AdaGrad & 200 & 1.50 & 0.4626 & 0.5286 & 0.5265 & 193 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Which method reduces the loss fastest?} Mini-batch AdaGrad, at
+every time budget: at $t=\SI{0.1}{s}$ its training loss is $0.489$ vs.\
+$0.506$ (mini-batch GD) and $0.538$ (full-batch GD); at $t=\SI{0.3}{s}$ it
+reaches $0.475$ vs.\ $0.479$ and $0.501$. The adaptive per-parameter step
+size lets it take large early steps along rarely-active coordinates. Plain
+SGD is slowest in wall-clock time: single-example updates cannot exploit
+vectorised matrix products (\SI{3.5}{s} for only 30 epochs) and the
+prescribed learning rate $0.001$ makes per-update progress tiny.
+
+\textbf{When does each model start to overfit?} Mini-batch GD attains its
+minimum validation loss ($0.5281$) at epoch 72 ($t=\SI{0.47}{s}$); the
+validation loss then drifts up to $0.5301$ while the training loss keeps
+falling, i.e.\ mild overfitting from roughly epoch 72 onward. Mini-batch
+AdaGrad reaches its minimum ($0.5265$) at epoch 193 of 200, so it barely
+begins to overfit at the very end of its budget. Full-batch GD (500
+epochs) and SGD (30 epochs) never overfit within their prescribed budgets:
+their validation losses are still decreasing at the final epoch --- both
+are stopped while still underfitting.
+
+\section{Part (c): Features, Preprocessing and Final Model}
+
+We use all 392 given feature columns (78 baseline $+$ 314 Goodfellow
+et~al.) plus 8 features engineered from the raw \SI{30}{s}/\SI{250}{Hz}
+ECG with NumPy/SciPy only. The engineered family is
+\emph{beat-detection-free}: the signal is band-passed to the QRS band
+(5--15\,\si{Hz}), rectified and smoothed into an amplitude envelope, and
+rhythm regularity is read from the envelope's autocorrelation --- a
+strong, sharp peak in the physiological lag range (30--240\,bpm) indicates
+a periodic rhythm, whereas AF (``irregularly irregular'') flattens it.
+\begin{itemize}\itemsep1pt
+  \item \emph{Envelope autocorrelation}: peak height, its lag (bpm),
+  strongest secondary peak, and autocorrelation at a fixed 50\,bpm lag;
+  \item \emph{Envelope shape}: $p_{90}/p_{10}$ dynamic ratio and the
+  respiratory-band (0.15--0.4\,\si{Hz}) modulation fraction;
+  \item \emph{Band structure}: correlation between the 1--8\,\si{Hz} and
+  8--20\,\si{Hz} envelopes, and a detrended-signal energy fraction.
+\end{itemize}
+Preprocessing (fitted on \texttt{train.csv} only, applied unchanged to
+val/test): non-finite $\to$ NaN, per-column median imputation,
+standardisation, clipping to $\pm 10$ standard deviations, removal of
+near-constant columns. The final classifier is \textbf{L1-regularised
+binary logistic regression} (liblinear) with the metric's own cost ratio
+as class weights (Sec.~3); $C$ is chosen from $\{10^{-2},10^{-3},
+10^{-4}\}$ by \emph{patient-grouped} 5-fold cross-validation (no patient
+split across folds), scoring the competition metric $M$ on pooled
+out-of-fold $+$ validation predictions. Chosen $C=0.01$; the L1 penalty
+performs implicit feature selection, keeping 150 of 398 features.
+
+\textbf{Top 10 features} (ranked by absolute standardised regression
+coefficient of the final model; all inputs standardised, so magnitudes are
+directly comparable):
+
+\begin{center}\small
+\begin{tabular}{@{}clcr@{}}
+\toprule
+\# & Feature & Modality & $|\text{std.\ coef}|$ \\
+\midrule
+1 & \texttt{swt\_d\_1\_energy\_entropy} & given & 2.0044 \\
+2 & \texttt{swt\_d\_4\_energy\_entropy} & given & 1.2402 \\
+3 & \texttt{swt\_a\_4\_higuchi\_fractal} & given & 1.1462 \\
+4 & \texttt{cb\_env\_ac\_peak} & raw-signal engineered & 1.0052 \\
+5 & \texttt{p\_wave\_corr\_coeff\_median} & given & 0.9673 \\
+6 & \texttt{full\_waveform\_median} & given & 0.7144 \\
+7 & \texttt{p\_wave\_fisher\_info\_median} & given & 0.7026 \\
+8 & \texttt{sig\_thresh\_crossing\_low} & given & 0.6776 \\
+9 & \texttt{rri\_cluster\_ssd\_3} & given & 0.6734 \\
+10 & \texttt{swt\_d\_2\_higuchi\_fractal} & given & 0.6444 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\emph{Interpretation.} Wavelet (SWT) energy-entropy and fractal-dimension
+descriptors of waveform complexity dominate; \texttt{p\_wave\_corr\_coeff\_median}
+carries a negative coefficient (consistent P-waves argue against AF), and
+our engineered \texttt{cb\_env\_ac\_peak} ranks fourth overall, also
+negative --- a strong envelope-autocorrelation peak means a periodic
+rhythm and therefore \emph{not} AF.
+
+\section{Class Imbalance}
+
+AF is the minority class, and $M=\mathrm{TPR}-\mathrm{FPR}/\varepsilon$
+($\varepsilon=0.01$) punishes a false positive roughly $100\times$ more
+than it rewards a true positive. We therefore encode the metric's own cost
+ratio into the training loss: class weights $\{0{:}\,100P/N,\;1{:}\,1\}$
+with $P,N$ the training AF/non-AF counts, so one false positive costs the
+loss as much as the $M$-equivalent number of missed AF windows. Compared
+with the unweighted model (same features, same $C$, its own threshold by
+the same rule), on \texttt{val.csv}:
+
+\begin{center}\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Model & $M$ & TP & FP & Recall & FPR & Avg.\ Precision \\
+\midrule
+cost-weighted (ours) & -2.4371 & 2223 & 408 & 0.603 & 0.03040 & 0.7938 \\
+unweighted & -3.1418 & 2619 & 517 & 0.710 & 0.03852 & 0.7693 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+$M$, FP and FPR respond most directly to the reweighting, because
+weighting shifts the decision boundary toward high precision; Average
+Precision moves far less, since AP measures the \emph{ranking} of scores,
+which reweighting changes only mildly. AP alone would therefore
+understate the benefit of imbalance handling for this metric, while
+$M$/FP/FPR reveal it.
+
+\section{Threshold Selection}
+
+The decision threshold is treated as a model parameter. We pool
+patient-grouped out-of-fold predictions on \texttt{train.csv} with direct
+predictions on \texttt{val.csv} (both from models that never saw the
+scored patients) and choose the threshold maximising pooled $M$, subject
+to a recall floor of $0.10$ consistent with the task's eligibility
+rule (submissions with $\mathrm{TPR}<0.1$ are not graded); the floor also
+guards against degenerate all-negative solutions. Chosen threshold:
+$0.4105$. Figure~\ref{fig:thr}(a) shows $M$ vs.\ threshold on
+\texttt{val.csv} with the chosen value marked. Figure~\ref{fig:thr}(b)
+sweeps the penalty $1/\varepsilon$ uniformly over $[10,1000]$: as
+$1/\varepsilon$ grows, each false positive becomes more expensive, so the
+best-achievable $M$ decreases monotonically (from $+0.440$ at
+$1/\varepsilon=10$ to $-0.074$ at $1/\varepsilon=1000$) and the
+threshold achieving it increases toward the top of the score distribution
+(from $0.049$ to $0.999$). Notably the optimal threshold does not
+drift smoothly --- it \emph{jumps} from ${\sim}0.05$ to ${\sim}1$ around
+$1/\varepsilon\approx 25$, a phase transition where the high-recall
+operating point stops paying for its false positives; beyond it, only
+near-certain predictions remain worth making.
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}{0.53\textwidth}
+    \includegraphics[width=\linewidth]{figs/fig_c_threshold.png}
+    \caption{$M$ vs.\ threshold on \texttt{val.csv}.}
+  \end{subfigure}\hfill
+  \begin{subfigure}{0.45\textwidth}
+    \includegraphics[width=\linewidth]{figs/fig_c_eps.png}
+    \caption{Best $M$ and its threshold vs.\ $1/\varepsilon$.}
+  \end{subfigure}
+  \caption{Threshold analysis on \texttt{val.csv}; the dashed line marks
+  the submitted threshold.}
+  \label{fig:thr}
+\end{figure}
+
+\section{Final Metrics of the Submitted Model (\texttt{val.csv})}
+
+\begin{center}\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Model / operating point & $M$ & TP & FP & AF recall & AF FPR \\
+\midrule
+final model @ chosen $t$ & -2.4371 & 2223 & 408 & 0.603 & 0.03040 \\
+final model @ $0.5$ & -2.4269 & 2123 & 403 & 0.576 & 0.03003 \\
+part (a) baseline @ $0.5$ & -3.3820 & 2860 & 558 & 0.776 & 0.04158 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The part (a) baseline is plain (unweighted, L2) logistic regression on
+only the 78 baseline features at threshold $0.5$, i.e.\ the part (a)
+recipe applied to this binary task.
+
+\subsection*{Disclosure}
+AI assistance (Anthropic's Claude) was used throughout Part 2 for code
+development, debugging, verification against the released reference
+weight snapshots, and feature-engineering ideas; all submitted code was
+reviewed and is understood by us. Open-source libraries: NumPy, pandas,
+SciPy, scikit-learn, matplotlib. Feature ideas for Part (c) draw on the
+PhysioNet/CinC 2017 literature: Christov \& Krasteva (HRV $+$
+atrial-activity features with a linear classifier), Datta et~al.\
+(challenge winners; rhythm-feature pool and noise handling) and Sarkar
+et~al.\ (Lorenz-plot rhythm measures); the 314 given columns come from the
+published Goodfellow et~al.\ feature extractor.
+
+\end{document}

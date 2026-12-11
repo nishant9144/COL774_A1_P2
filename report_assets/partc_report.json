@@ -1,0 +1,125 @@
+{
+ "C": 0.01,
+ "threshold": 0.4104652002918479,
+ "nnz": 150,
+ "d": 398,
+ "top10": [
+  {
+   "name": "swt_d_1_energy_entropy",
+   "modality": "given feature",
+   "coef": 2.0044
+  },
+  {
+   "name": "swt_d_4_energy_entropy",
+   "modality": "given feature",
+   "coef": -1.2402
+  },
+  {
+   "name": "swt_a_4_higuchi_fractal",
+   "modality": "given feature",
+   "coef": 1.1462
+  },
+  {
+   "name": "cb_env_ac_peak",
+   "modality": "raw-signal engineered",
+   "coef": -1.0052
+  },
+  {
+   "name": "p_wave_corr_coeff_median",
+   "modality": "given feature",
+   "coef": -0.9673
+  },
+  {
+   "name": "full_waveform_median",
+   "modality": "given feature",
+   "coef": -0.7144
+  },
+  {
+   "name": "p_wave_fisher_info_median",
+   "modality": "given feature",
+   "coef": 0.7026
+  },
+  {
+   "name": "sig_thresh_crossing_low",
+   "modality": "given feature",
+   "coef": -0.6776
+  },
+  {
+   "name": "rri_cluster_ssd_3",
+   "modality": "given feature",
+   "coef": 0.6734
+  },
+  {
+   "name": "swt_d_2_higuchi_fractal",
+   "modality": "given feature",
+   "coef": -0.6444
+  }
+ ],
+ "imbalance": {
+  "weighted": {
+   "M": -2.4370827108749396,
+   "tpr": 0.6029292107404394,
+   "fpr": 0.03040011921615379,
+   "tp": 2223,
+   "fp": 408,
+   "precision": 0.8449258836944128,
+   "threshold": 0.4104652002918479,
+   "AP": 0.7937953322515632
+  },
+  "unweighted": {
+   "M": -3.1418383647452903,
+   "tpr": 0.71033360455655,
+   "fpr": 0.0385217196930184,
+   "tp": 2619,
+   "fp": 517,
+   "precision": 0.8351403061224489,
+   "threshold": 0.7368192473919041,
+   "AP": 0.7693230961882921
+  }
+ },
+ "val_M_at_threshold": -2.436811487658232,
+ "val_best_M": -0.007179786395095049,
+ "eps_sweep": {
+  "inv_eps": [
+   10,
+   1000
+  ],
+  "best_m_ends": [
+   0.44002817358698126,
+   -0.07423887290131664
+  ],
+  "best_t_ends": [
+   0.04920975042830072,
+   0.9994958171137683
+  ]
+ },
+ "final_table": {
+  "final @ chosen t": {
+   "M": -2.4370827108749396,
+   "tpr": 0.6029292107404394,
+   "fpr": 0.03040011921615379,
+   "tp": 2223,
+   "fp": 408,
+   "precision": 0.8449258836944128,
+   "threshold": 0.4104652002918479
+  },
+  "final @ 0.5": {
+   "M": -2.4269499844866624,
+   "tpr": 0.5758068890697043,
+   "fpr": 0.03002756873556367,
+   "tp": 2123,
+   "fp": 403,
+   "precision": 0.8404592240696753,
+   "threshold": 0.5
+  },
+  "part(a) baseline @ 0.5": {
+   "M": -3.381964963602717,
+   "tpr": 0.7756983997830215,
+   "fpr": 0.041576633633857385,
+   "tp": 2860,
+   "fp": 558,
+   "precision": 0.8367466354593329,
+   "threshold": 0.5
+  }
+ }
+}

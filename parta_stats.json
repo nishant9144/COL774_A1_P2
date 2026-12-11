@@ -1,0 +1,38 @@
+{
+ "full_batch": {
+  "total_time": 0.88,
+  "final_train": 0.4793,
+  "final_val": 0.5339,
+  "min_val": 0.5339,
+  "min_val_epoch": 500,
+  "epochs": 500,
+  "min_val_time": 0.88
+ },
+ "mini_batch": {
+  "total_time": 1.27,
+  "final_train": 0.4652,
+  "final_val": 0.5301,
+  "min_val": 0.5281,
+  "min_val_epoch": 72,
+  "epochs": 200,
+  "min_val_time": 0.47
+ },
+ "sgd": {
+  "total_time": 3.49,
+  "final_train": 0.4857,
+  "final_val": 0.535,
+  "min_val": 0.535,
+  "min_val_epoch": 30,
+  "epochs": 30,
+  "min_val_time": 3.49
+ },
+ "adagrad": {
+  "total_time": 1.5,
+  "final_train": 0.4626,
+  "final_val": 0.5286,
+  "min_val": 0.5265,
+  "min_val_epoch": 193,
+  "epochs": 200,
+  "min_val_time": 1.45
+ }
+}
